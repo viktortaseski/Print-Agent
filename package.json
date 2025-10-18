@@ -1,0 +1,12 @@
+{
+  "name": "print-agent",
+  "private": true,
+  "type": "commonjs",
+  "scripts": {
+    "start": "node index.js",
+    "test-receipt": "node -e \"require('dotenv').config(); const {printReceipt}=require('./print/receipt'); printReceipt({ orderId:9999, tableName:'Table 07', createdAtISO:new Date().toISOString(), items:[{name:'Espresso',quantity:1,price:2.4},{name:'Pizza',quantity:2,price:7.9}], subtotal:2.4+2*7.9, tip:0, taxRate:0, payment:'PAYMENT DUE'}).then(()=>console.log('ok')).catch(e=>console.error(e))\""
+  },
+  "dependencies": {
+    "dotenv": "^16.4.5"
+  }
+}
