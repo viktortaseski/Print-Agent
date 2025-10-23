@@ -3,7 +3,14 @@ const fs = require("fs");
 const path = require("path");
 const os = require("os");
 
-const PRINTER = process.env.PRINTER_QUEUE || "PrinterCMD_ESCPO_POS80_Printer_USB";
+let PRINTER = process.env.PRINTER_QUEUE || "PrinterCMD_ESCPO_POS80_Printer_USB";
+
+function setPrinterQueue(name) {
+    if (typeof name === "string" && name.trim()) {
+        PRINTER = name.trim();
+    }
+    return PRINTER;
+}
 const CHARS_PER_LINE = 48;
 
 // --- ESC/POS shorthands ---
@@ -85,18 +92,52 @@ function itemLineWithNote(qty, name, note) {
     return Buffer.concat(out);
 }
 
-function buildReceipt({
-    headerTitle = process.env.RECEIPT_NAME || "SELFSERV",
-    phone = process.env.RECEIPT_PHONE || "69 937 000",
-    address = process.env.RECEIPT_ADDRESS || "Koper",
-    orderId,
-    createdAtISO,
-    tableName,
-    cashier = "SelfServ",
-    items = [],
-    payment = "PAYMENT DUE",
-    cut = "full",
-}) {
+function buildReceipt(payload = {}) {
+    const {
+        headerTitle = process.env.RECEIPT_NAME || "SELFSERV",
+        phone,
+        address,
+        taxId,
+        restaurant = {},
+        orderId,
+        createdAtISO,
+        tableName,
+        cashier = "SelfServ",
+        items = [],
+        payment = "PAYMENT DUE",
+        cut = "full",
+    } = payload;
+
+    const restaurantName =
+        restaurant.name ||
+        restaurant.restaurantName ||
+        payload.restaurantName ||
+        headerTitle;
+
+    const phoneLine =
+        restaurant.phone ||
+        restaurant.phone_number ||
+        payload.restaurantPhone ||
+        phone ||
+        process.env.RECEIPT_PHONE ||
+        "";
+
+    const addressLine =
+        restaurant.address ||
+        restaurant.address_line ||
+        payload.restaurantAddress ||
+        address ||
+        process.env.RECEIPT_ADDRESS ||
+        "";
+
+    const taxIdLine =
+        restaurant.tax_id ||
+        restaurant.taxId ||
+        payload.restaurantTaxId ||
+        taxId ||
+        process.env.RECEIPT_TAX_ID ||
+        "";
+
     const nowStr = createdAtISO ? new Date(createdAtISO).toLocaleString() : new Date().toLocaleString();
 
     const buf = [];
@@ -105,10 +146,14 @@ function buildReceipt({
     buf.push(init());
 
     // 2) HEADER
-    buf.push(alignCenter(), boldOn(), sizeBig(), line(headerTitle));
+    buf.push(alignCenter(), boldOn(), sizeBig(), line(headerTitle || "SELFSERV"));
     buf.push(sizeNormal(), boldOff());
-    if (phone) buf.push(line(phone));
-    if (address) buf.push(line(address));
+    if (restaurantName && restaurantName !== headerTitle) {
+        buf.push(boldOn(), line(restaurantName), boldOff());
+    }
+    if (phoneLine) buf.push(line(`Phone: ${phoneLine}`));
+    if (addressLine) buf.push(line(addressLine));
+    if (taxIdLine) buf.push(line(`Tax ID: ${taxIdLine}`));
 
     // 3) META
     buf.push(feed(1));
@@ -191,4 +236,4 @@ async function printBatch(payloads = []) {
     await sendRawToPrinter(all);
 }
 
-module.exports = { printReceipt, buildReceipt, printBatch };
+module.exports = { printReceipt, buildReceipt, printBatch, setPrinterQueue };
