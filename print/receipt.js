@@ -92,7 +92,177 @@ function itemLineWithNote(qty, name, note) {
     return Buffer.concat(out);
 }
 
+function groupItemsByCategory(payloadItems = [], payload = {}) {
+    const directGroups = Array.isArray(payload.itemsByCategory) ? payload.itemsByCategory : null;
+    if (directGroups && directGroups.length) {
+        return directGroups
+            .map((group) => {
+                const items = Array.isArray(group.items) ? group.items : [];
+                if (!items.length) return null;
+                const label = String(group.category_name || group.category_slug || "Uncategorized").trim() || "Uncategorized";
+                return {
+                    label,
+                    slug: group.category_slug || null,
+                    items,
+                };
+            })
+            .filter(Boolean);
+    }
+
+    const buckets = new Map();
+    for (const item of payloadItems) {
+        if (!item) continue;
+        const slug = String(item.category_slug || "").trim().toLowerCase();
+        const name = String(item.category_name || item.category || item.categorySlug || item.categoryName || "").trim();
+        const key = slug || name.toLowerCase() || "uncategorized";
+        if (!buckets.has(key)) {
+            buckets.set(key, {
+                label: name || slug || "Uncategorized",
+                items: [],
+            });
+        }
+        buckets.get(key).items.push(item);
+    }
+
+    return Array.from(buckets.values()).filter((group) => group.items.length);
+}
+
+function firstText(...values) {
+    for (const value of values) {
+        if (Array.isArray(value)) {
+            const nested = firstText(...value);
+            if (nested) return nested;
+            continue;
+        }
+        if (typeof value === "string") {
+            const trimmed = value.trim();
+            if (trimmed) return trimmed;
+        }
+    }
+    return "";
+}
+
+function extractPersonName(candidate) {
+    if (!candidate) return "";
+    if (typeof candidate === "string") return candidate.trim();
+    if (typeof candidate === "object") {
+        return firstText(
+            candidate.username,
+            candidate.userName,
+            candidate.name,
+            candidate.fullName,
+            candidate.full_name,
+            candidate.displayName,
+            candidate.display_name,
+            candidate.email
+        );
+    }
+    return "";
+}
+
+function resolveOrderActor(payload = {}, fallbackCashier) {
+    const roleRaw = firstText(
+        payload.createdByRole,
+        payload.created_by_role,
+        payload.orderSource,
+        payload.order_source,
+        payload.orderOrigin,
+        payload.order_origin,
+        payload.source,
+        payload.origin
+    );
+    const normalizedRole = roleRaw ? roleRaw.toLowerCase() : "";
+
+    let waiterName = firstText(
+        payload.waiterUsername,
+        payload.waiter_username,
+        payload.waiter_name,
+        payload.waiterLabel,
+        payload.waiter_label,
+        payload.waiterDisplayName,
+        payload.waiter_display_name,
+        payload.employeeUsername,
+        payload.employee_username,
+        payload.employee_name,
+        payload.employeeDisplayName,
+        payload.employee_display_name
+    );
+
+    if (!waiterName) {
+        const personCandidates = [
+            payload.waiter,
+            payload.waiterUser,
+            payload.waiter_user,
+            payload.createdBy,
+            payload.created_by,
+            payload.employee,
+            payload.assignedWaiter,
+            payload.assigned_waiter,
+        ];
+        for (const person of personCandidates) {
+            waiterName = extractPersonName(person);
+            if (waiterName) break;
+        }
+    }
+
+    const customerValueRaw = firstText(
+        payload.customerOrderLabel,
+        payload.customerOrderText,
+        payload.customerLabel,
+        payload.customer_label,
+        payload.orderLabel,
+        payload.order_label,
+        payload.customerNote,
+        payload.customer_note
+    );
+    const customerValue = customerValueRaw || "Customer order";
+
+    const truthy = (val) => {
+        if (val === true) return true;
+        if (typeof val === "string") {
+            const normalized = val.trim().toLowerCase();
+            return normalized === "true" || normalized === "1" || normalized === "yes";
+        }
+        return false;
+    };
+
+    const isCustomer = [
+        normalizedRole === "customer",
+        normalizedRole === "qr",
+        normalizedRole === "code",
+        normalizedRole === "selfserv",
+        normalizedRole === "self-serve",
+        truthy(payload.customerOrder),
+        truthy(payload.isCustomerOrder),
+        truthy(payload.viaCustomer),
+    ].some(Boolean);
+
+    if (isCustomer) {
+        return { label: "Customer", value: customerValue };
+    }
+
+    if (
+        [
+            normalizedRole === "waiter",
+            normalizedRole === "staff",
+            normalizedRole === "employee",
+            normalizedRole === "server",
+        ].some(Boolean) || waiterName
+    ) {
+        return { label: "Waiter", value: waiterName || "—" };
+    }
+
+    if (!normalizedRole && !waiterName && (!fallbackCashier || /^selfserv$/i.test(fallbackCashier))) {
+        return { label: "Customer", value: customerValue };
+    }
+
+    const cashierValue = firstText(fallbackCashier);
+    const cashierLabel = firstText(payload.cashierLabel, payload.cashier_label) || "Cashier";
+    return { label: cashierLabel, value: cashierValue || "—" };
+}
+
 function buildReceipt(payload = {}) {
+    const defaultCashier = process.env.RECEIPT_CASHIER || "SelfServ";
     const {
         headerTitle = process.env.RECEIPT_NAME || "SELFSERV",
         phone,
@@ -102,7 +272,7 @@ function buildReceipt(payload = {}) {
         orderId,
         createdAtISO,
         tableName,
-        cashier = "SelfServ",
+        cashier = defaultCashier,
         items = [],
         payment = "PAYMENT DUE",
         cut = "full",
@@ -146,6 +316,7 @@ function buildReceipt(payload = {}) {
     buf.push(init());
 
     // 2) HEADER
+    buf.push(feed(2));
     buf.push(alignCenter(), boldOn(), sizeBig(), line(headerTitle || "SELFSERV"));
     buf.push(sizeNormal(), boldOff());
     if (restaurantName && restaurantName !== headerTitle) {
@@ -159,12 +330,27 @@ function buildReceipt(payload = {}) {
     buf.push(feed(1));
     buf.push(boldOn(), justify(`Order: #${orderId ?? "—"}`, nowStr), boldOff());
     if (tableName) buf.push(justify("Table:", tableName));
-    buf.push(justify("Cashier:", cashier));
+    const actor = resolveOrderActor(payload, cashier);
+    const metaLabel = actor.label || "Cashier";
+    const metaValue = actor.value || cashier || "—";
+    buf.push(justify(`${metaLabel}:`, metaValue));
     buf.push(rule("-"));
 
     // 4) ITEMS (each prints its own note/blank below)
     buf.push(alignLeft(), sizeNormal(), boldOff());
-    items.forEach(it => buf.push(itemLineWithNote(it.quantity, it.name, it.note)));
+    const groupedItems = groupItemsByCategory(items, payload);
+    if (groupedItems.length) {
+        groupedItems.forEach((group, idx) => {
+            const label = String(group.label || "").trim() || "Uncategorized";
+            buf.push(boldOn(), line(label.toUpperCase()), boldOff());
+            group.items.forEach(it => {
+                buf.push(itemLineWithNote(it.quantity, it.name, it.note));
+            });
+            if (idx !== groupedItems.length - 1) buf.push(line(""));
+        });
+    } else {
+        items.forEach(it => buf.push(itemLineWithNote(it.quantity, it.name, it.note)));
+    }
 
     // 5) PAYMENT (no order-level note section anymore)
     buf.push(rule("-"));
@@ -215,25 +401,17 @@ async function printReceipt(payload) {
     try { spawn("cupsenable", [PRINTER]); } catch { }
     try { spawn("cupsaccept", [PRINTER]); } catch { }
 
-    const buf = buildReceipt({
-        headerTitle: payload.headerTitle,
-        phone: payload.phone,
-        address: payload.address,
-        orderId: payload.orderId,
-        tableName: payload.tableName,
-        createdAtISO: payload.createdAtISO,
-        items: payload.items || [],
-        payment: payload.payment || "PAYMENT DUE",
-        cut: "full",
-    });
+    const source = payload && typeof payload === "object" ? payload : {};
+    const buf = buildReceipt({ ...source, cut: source.cut ?? "full" });
 
     await sendRawToPrinter(buf);
 }
 
 async function printBatch(payloads = []) {
-    let all = Buffer.alloc(0);
-    for (const p of payloads) all = Buffer.concat([all, buildReceipt(p || {})]);
-    await sendRawToPrinter(all);
+    if (!Array.isArray(payloads) || payloads.length === 0) return;
+    const buffers = payloads.map((payload) => buildReceipt(payload || {}));
+    const merged = buffers.length === 1 ? buffers[0] : Buffer.concat(buffers);
+    await sendRawToPrinter(merged);
 }
 
 module.exports = { printReceipt, buildReceipt, printBatch, setPrinterQueue };
